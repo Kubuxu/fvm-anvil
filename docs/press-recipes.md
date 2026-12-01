@@ -178,20 +178,13 @@ FWSS or dataset listener actors. Proxy views and upgrade-control paths are expec
 operations that invoke an omitted listener are outside this recipe's contract and require adding that
 listener actor explicitly.
 
-### Prepared archive
+### Verify the import
 
-The local `snapshots/pdp-verifier-mainnet-v3.4.0.press.car.zst` artifact is 2,062,000,595 bytes. Its
-inspected roots are:
-
-```text
-metadata: bafy2bzaceaikjfyizozynzde3sh5f36cet5omc42kvbqtohxh2u7dpfxtx26u
-prepared: bafy2bzacedxp7q7gkbh7jt62b3rn7tmfbc5pvkc334ymvsu3rkqdka3adkriw
-```
-
-Inspection records the source owner
-`0x3569b2600877a9f42d9ebdd205386f3f3788f3e5` and the replacement Anvil owner. The public behavior
-checks for this archive are the proxy and implementation code, ERC-1967 implementation address,
-`VERSION()` 3.4.0, patched `owner()`, and owner/non-owner upgrade authorization paths.
+For the pinned source snapshot, inspection records the source owner
+`0x3569b2600877a9f42d9ebdd205386f3f3788f3e5` and the replacement Anvil owner.
+Through RPC, verify that both the proxy and implementation have code, the ERC-1967 slot
+points to the expected implementation, `VERSION()` returns 3.4.0, `owner()` returns the
+patched owner, and upgrade authorization distinguishes owner from non-owner callers.
 
 ### Historical benchmark reports
 

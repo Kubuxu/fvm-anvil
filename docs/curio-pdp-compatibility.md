@@ -83,8 +83,10 @@ Lotus randomness and native object-store methods are not implied by this boundar
 - The [database/indexing profile](../tests/curio/README.md#database-networking-and-indexing-behavior)
   disables advertisements but retains proof caching. In particular, the `withIPFSIndexing`
   metadata key must be absent; a present key with value `"false"` opts in.
-- Node state is in memory. A restarted node needs fresh contracts and clean dedicated Curio
-  databases; an old deployment manifest does not restore state.
+- Without a [live checkpoint](press.md#exporting-a-running-node), restarting the node
+  loses the local deployment. The tested fresh workflow uses clean dedicated Curio databases.
+  A checkpoint preserves FVM state but does not restore Curio's databases or establish
+  that Curio can resume against the restored chain.
 
 ## Exercised verification
 

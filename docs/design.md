@@ -20,7 +20,8 @@ Product scope:
 - Ethereum JSON-RPC for `cast`, Alloy clients, contract deployment, calls, transactions, receipts,
   logs, and gas measurement.
 - Execution by `ref-fvm`, not `revm`.
-- Official builtin actor bundle by default, with an alternate v18 bundle selectable at startup.
+- A pinned official builtin actor bundle for the selected network version, with a compatible local
+  CAR override.
 - Minimal Filecoin actor state needed for EAM/EVM execution and gas accounting.
 - Anvil-compatible transaction pooling, block production, snapshots, reverts, and development
   controls where FEVM can implement them honestly.

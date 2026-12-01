@@ -57,11 +57,12 @@ runners.
 
 ## Exporting a running node
 
-Deploy and configure the application on a running node, then save its state:
+Deploy and configure the application on a running node, then save its state and start a second
+node on a different port:
 
 ```bash
 fvm-anvil export-state --rpc-url http://127.0.0.1:8545 --output app.car.zst
-fvm-anvil --state app.car.zst
+fvm-anvil --state app.car.zst --port 8546
 ```
 
 The export is a portable ForestCAR checkpoint of the complete adopted FVM state, including
@@ -69,7 +70,8 @@ direct state changes made without mining. It does not need the original Press ar
 checkpoint. Restore uses the saved chain ID, block gas limit, head number, timestamp, and base
 fee. Use a matching builtin actor bundle; pass `--actor-bundle` again if the node used a custom
 bundle. Restore preserves balances and nonces without reapplying genesis funding, and the archive
-does not contain wallet keys.
+does not contain wallet keys. Retain the original signing credentials securely and use them
+to sign transactions outside the restored node.
 
 The restored head starts a fresh synthetic chain. Earlier blocks, transaction receipts, logs,
 pending transactions, snapshot IDs, and process controls are not restored.

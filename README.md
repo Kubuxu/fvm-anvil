@@ -1,127 +1,112 @@
 # fvm-anvil
 
-`fvm-anvil` is a local Ethereum JSON-RPC node that executes transactions with `ref-fvm` and Filecoin's builtin EAM, EVM, and EthAccount actors. It is intended for contract development and gas measurement where Filecoin execution semantics matter.
+`fvm-anvil` is a local development node for Filecoin smart contracts. Deploy and
+call contracts with Foundry over Ethereum JSON-RPC, but execute them with
+`ref-fvm` and Filecoin's builtin actors. The `gasUsed` in a receipt is Filecoin
+gas, not Ethereum gas measured by `revm`.
 
-Ethereum blocks, receipts, and state queries are compatibility views over FVM actor state. Gas values reported through Ethereum RPC are FVM gas, not `revm` gas.
+## Run a local node
 
-## Status
-
-The core workflow is implemented: contract deployment, calls, transactions, receipts, logs, gas estimation, manual and automatic mining, and snapshots. The RPC surface is smaller than Anvil's; the current method list is maintained in [the design document](docs/design.md#implemented-rpc-compatibility).
-
-Curio PDP is also supported: native Filecoin head/history/beacon APIs and WebSocket head
-notifications work alongside Ethereum RPC. The writable Skiff workflow is verified with
-a freshly deployed FWSS 1.5.0/PDPVerifier 3.5.0 stack and Docker PostgreSQL/ScyllaDB.
-
-This project does not provide Filecoin consensus, Forge cheatcodes, general remote-chain forking, or opcode-level Geth traces.
-
-## Build and run
-
-The repository pins its Rust toolchain. Build and start the node with:
+From the repository root, build with the [pinned Rust toolchain](rust-toolchain.toml)
+and leave the node running:
 
 ```bash
 cargo build --release -p fvm-anvil
 target/release/fvm-anvil
 ```
 
-The default RPC endpoint is `http://127.0.0.1:8545`, with chain ID `31337`. Ten deterministic development accounts are funded with 10,000 FIL each. The account keys and mnemonic are development credentials and must not be used on a public network.
+By default the node listens at `http://127.0.0.1:8545`, uses chain ID `31337`,
+and funds ten development accounts with 10,000 FIL each. It downloads and
+verifies the official builtin actor bundle if it isn't cached. Keep the node
+on a trusted interface and never use its default keys on a public network.
 
-On first startup, the node downloads and verifies the pinned builtin-actors bundle.
-Use `--network-version` to select a [supported network/actor pair](docs/design.md#versions-and-default-environment),
-or `--actor-bundle` for a compatible local CAR. Imported state must match the selected
-network version and bundle manifest.
+## Deploy a contract and inspect its gas
 
-```bash
-cast chain-id --rpc-url http://127.0.0.1:8545
-cast balance 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
-  --rpc-url http://127.0.0.1:8545
-```
-
-Run `target/release/fvm-anvil --help` for account, genesis, mining, actor-bundle, prepared-state, and server options.
-
-### Save and restore local state
-
-After deploying and configuring your application, save the running node's state:
+In a second terminal at the repository root, use [Foundry](https://getfoundry.sh/)
+(`forge` and `cast`) and `jq`. Deploy the repository's example contract with an
+initial value of `41`, signing locally with the first development key from the
+node's startup banner:
 
 ```bash
-target/release/fvm-anvil export-state --output app.car.zst
+RPC_URL=http://127.0.0.1:8545
+read -rsp 'First development private key: ' DEV_KEY
+printf '\n'
+
+CONTRACT=$(forge create --root tests/acceptance --broadcast --json \
+  --rpc-url "$RPC_URL" --private-key "$DEV_KEY" \
+  src/NarrowSlice.sol:NarrowSlice --constructor-args 41 | jq -er '.deployedTo')
+cast call "$CONTRACT" 'value()(uint256)' --rpc-url "$RPC_URL"  # 41
 ```
 
-Stop the original node or choose a different port, then start from the checkpoint:
+Take an in-memory snapshot, change the value, and inspect the mined transaction:
 
 ```bash
-target/release/fvm-anvil --state app.car.zst
+SNAPSHOT=$(cast rpc --rpc-url "$RPC_URL" anvil_snapshot | jq -er '.')
+TX=$(cast send "$CONTRACT" 'setValue(uint256)' 99 --async \
+  --rpc-url "$RPC_URL" --private-key "$DEV_KEY")
+
+cast receipt "$TX" --rpc-url "$RPC_URL"
+cast rpc --rpc-url "$RPC_URL" filecoin_getGasBreakdown "$TX"
+cast rpc --rpc-url "$RPC_URL" filecoin_getGasTrace "$TX"
 ```
 
-Checkpoints preserve contracts, storage, balances, and nonces, not transaction history.
-See [live state export](docs/press.md#exporting-a-running-node) for actor-bundle requirements
-and listener safety.
-
-## Curio PDP and fresh FWSS deployment
-
-Follow the [step-by-step Curio/FWSS guide](tests/curio/README.md) to select the tested
-source revisions, build Skiff, launch a local node, deploy the contract graph, and run
-dataset creation, piece ingestion, and real proof submission.
-
-Native `Filecoin.*` and Ethereum methods share `/rpc/v1`; `Filecoin.ChainNotify` uses
-Go-compatible WebSocket channels. The guide includes direct RPC examples, Curio's
-WebSocket-origin configuration, signer setup, result inspection, and clean repeat runs.
-
-This workflow starts from fresh local state, not a downloaded mainnet snapshot. Its default
-development payment token is native-FIL-backed Solady WETH, **not USDFC**; an existing
-real 18-decimal token can be supplied. PoRep, PoSt, native mining/wallet APIs, and general
-Lotus compatibility are not included.
-
-The [Curio PDP compatibility record](docs/curio-pdp-compatibility.md) lists the supported
-APIs, limits, tested revisions, and verification evidence. The separate
-[FWSS benchmark](benchmarks/fwss/README.md) uses historical imported state and a different
-deployment model.
-
-## Filecoin diagnostics
-
-Filecoin-specific data is kept outside standard Ethereum receipt fields:
+The receipt shows gas used and emitted logs. The breakdown shows fees, burns, and
+refunds; the trace shows nested actor calls and FVM gas charges in milligas.
+Revert after inspecting the transaction; this also removes its receipt and gas
+diagnostics from the local chain:
 
 ```bash
-cast rpc filecoin_getGasBreakdown TRANSACTION_HASH
-cast rpc filecoin_getGasTrace TRANSACTION_HASH
-cast rpc filecoin_getStateRoots
+cast rpc --rpc-url "$RPC_URL" anvil_revert "$SNAPSHOT"
+cast call "$CONTRACT" 'value()(uint256)' --rpc-url "$RPC_URL"  # 41
 ```
 
-The gas breakdown exposes ref-FVM burns, refunds, penalties, and miner tips. The gas trace contains nested actor calls and ref-FVM charge points in milligas.
+## Save state across restarts
 
-## Prepared Filecoin state
-
-The `press` tool can extract selected actors from a ForestCAR snapshot, apply explicit EVM code or storage patches, and produce a smaller archive for local execution:
+An in-memory snapshot disappears when the node stops. To keep the current
+state, export a checkpoint from your client terminal:
 
 ```bash
-cargo build --release -p press
-target/release/press build \
-  --snapshot SOURCE.forest.car.zst \
-  --recipe recipes/RECIPE.json \
-  --output OUTPUT.press.car.zst
-
-target/release/fvm-anvil --state OUTPUT.press.car.zst
+target/release/fvm-anvil export-state --rpc-url "$RPC_URL" --output app.car.zst
 ```
 
-Prepared-state format, validation, and limitations are documented in [docs/press.md](docs/press.md). Snapshot files are not included in the repository.
-
-## Development
+Start a second node in another terminal:
 
 ```bash
-cargo test --workspace
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+target/release/fvm-anvil --state app.car.zst --port 8546
 ```
 
-The public acceptance test requires Foundry (`cast` and `forge`) and `jq`. Run a node in another terminal, then:
+Back in the client terminal, read the contract from the restored node:
 
 ```bash
-RPC_URL=http://127.0.0.1:8545 \
-FILECOIN_ASSERTIONS=1 \
-tests/acceptance/run.sh
+cast call "$CONTRACT" 'value()(uint256)' --rpc-url http://127.0.0.1:8546  # 41
 ```
 
-See [AGENTS.md](AGENTS.md) for contribution constraints, [docs/design.md](docs/design.md) for architecture and behavior, and [docs/roadmap.md](docs/roadmap.md) for remaining work. Prepared-state examples are in [docs/press-recipes.md](docs/press-recipes.md).
+Checkpoints preserve contracts, storage, balances, and nonces, not transaction
+history or wallet keys. Keep the original signing credentials to send
+transactions after restore. See [live checkpoint requirements](docs/press.md#exporting-a-running-node).
+
+## More workflows
+
+- **Control blocks and test state.** Mine on demand with `--no-mining` and
+  `anvil_mine`, or produce timed blocks with `--block-time`. Set balances,
+  nonces, code, storage, and supported ERC-20 balances or allowances through
+  the [implemented Anvil RPC methods](docs/design.md#implemented-rpc-compatibility).
+- **Test against a mainnet deployment.** Use [Press](docs/press.md) to extract
+  selected contracts and their dependencies from a ForestCAR snapshot, optionally
+  patch state with a [recipe](docs/press-recipes.md), and start the node with
+  `--state`. Match the archive's [network version and actor bundle](docs/design.md#versions-and-default-environment).
+- **Run Curio PDP locally.** Follow the [Curio/FWSS guide](tests/curio/README.md)
+  to deploy a fresh stack, ingest a piece, and submit a proof. Curio uses native
+  Filecoin RPC and WebSocket head notifications alongside Ethereum RPC. See the
+  [tested compatibility boundary](docs/curio-pdp-compatibility.md).
+  For historical imported-state gas comparisons, see the [FWSS benchmark](benchmarks/fwss/README.md).
+
+This is not a full Anvil or Lotus replacement: no Forge cheatcodes, remote-chain
+forking, opcode-level Geth traces, Filecoin consensus, PoRep, or PoSt. Use
+`target/release/fvm-anvil --help` for CLI options, or see the [design reference](docs/design.md),
+[roadmap](docs/roadmap.md), and [contributor commands](AGENTS.md#commands-and-prerequisites).
 
 ## License
 
-Licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT License](LICENSE-MIT), at your option.
+Licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the
+[MIT License](LICENSE-MIT), at your option.
