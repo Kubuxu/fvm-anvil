@@ -1,10 +1,11 @@
+use std::fs::File;
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 
 use alloy_primitives::{Address, B256, Bytes, U256};
 use cid::Cid;
 use fvm_shared::version::NetworkVersion;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
 use crate::config::NodeConfig;
 use crate::error::NodeError;
@@ -244,6 +245,14 @@ impl NodeHandle {
         self.request(|reply| WorkerCommand::FilecoinStateRoots { reply }).await
     }
 
+    /// Builds a checkpoint on the worker, retaining export admission until the file is consumed.
+    pub async fn export_state(
+        &self,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<(File, OwnedSemaphorePermit), NodeError> {
+        self.request(|reply| WorkerCommand::ExportState { permit, reply }).await
+    }
+
     async fn request<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<Result<T, NodeError>>) -> WorkerCommand,
@@ -262,6 +271,8 @@ pub struct NodeStartupInfo {
     initial_block_number: u64,
     initial_timestamp: u64,
     base_fee_per_gas: u128,
+    chain_id: u64,
+    block_gas_limit: u64,
 }
 
 impl NodeStartupInfo {
@@ -283,6 +294,14 @@ impl NodeStartupInfo {
 
     pub const fn base_fee_per_gas(&self) -> u128 {
         self.base_fee_per_gas
+    }
+
+    pub const fn chain_id(&self) -> u64 {
+        self.chain_id
+    }
+
+    pub const fn block_gas_limit(&self) -> u64 {
+        self.block_gas_limit
     }
 }
 
@@ -469,6 +488,10 @@ enum WorkerCommand {
     FilecoinStateRoots {
         reply: Reply<FilecoinStateRoots>,
     },
+    ExportState {
+        permit: OwnedSemaphorePermit,
+        reply: Reply<(File, OwnedSemaphorePermit)>,
+    },
 }
 
 type Reply<T> = oneshot::Sender<Result<T, NodeError>>;
@@ -491,6 +514,8 @@ fn run_worker(
         initial_block_number: runtime.block_number(),
         initial_timestamp: runtime.initial_timestamp(),
         base_fee_per_gas: runtime.base_fee_per_gas(),
+        chain_id: runtime.chain_id(),
+        block_gas_limit: runtime.block_gas_limit(),
     };
     if ready.send(Ok(startup_info)).is_err() {
         return;
@@ -599,6 +624,11 @@ fn run_worker(
             }
             WorkerCommand::FilecoinStateRoots { reply } => {
                 let _ = reply.send(Ok(runtime.state_roots()));
+            }
+            WorkerCommand::ExportState { permit, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(runtime.export_state().map(|file| (file, permit)));
+                }
             }
         }
     }

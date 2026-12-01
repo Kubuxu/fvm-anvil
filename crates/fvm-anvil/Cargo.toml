@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 fvm-anvil-node.workspace = true
 fvm-anvil-rpc.workspace = true
+fvm-anvil-state.workspace = true
 alloy-primitives.workspace = true
 alloy-signer-local.workspace = true
 
@@ -24,6 +25,9 @@ clap.workspace = true
 rand_08.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ureq.workspace = true
+url.workspace = true

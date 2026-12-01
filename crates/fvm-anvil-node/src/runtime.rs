@@ -1,4 +1,6 @@
 use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -17,7 +19,11 @@ use fvm_anvil_eth::{
     project_event,
 };
 use fvm_anvil_state::{
-    ForestCar, evm::EvmState, prepared::PreparedStateMetadata, verify::validate_prepared_archive,
+    ForestCar,
+    checkpoint::{CheckpointMetadata, read_checkpoint, write_checkpoint},
+    evm::EvmState,
+    prepared::PreparedStateMetadata,
+    verify::validate_prepared_archive,
 };
 use fvm_ipld_blockstore::Blockstore;
 use fvm_ipld_encoding::CborStore;
@@ -136,9 +142,9 @@ impl MiningSchedule {
     }
 }
 
-struct PreparedInput {
-    archive: ForestCar,
-    metadata: PreparedStateMetadata,
+enum ArchiveMetadata {
+    Prepared(PreparedStateMetadata),
+    Checkpoint(CheckpointMetadata),
 }
 
 struct InitialState {
@@ -181,9 +187,9 @@ pub(crate) struct NodeRuntime {
 
 impl NodeRuntime {
     pub(crate) fn new(config: NodeConfig) -> Result<Self, NodeError> {
-        let prepared = config.prepared_state().map(load_prepared_state).transpose()?;
-        let (base, prepared_metadata) = match prepared {
-            Some(input) => (Some(input.archive), Some(input.metadata)),
+        let archive = config.prepared_state().map(load_state_archive).transpose()?;
+        let (base, metadata) = match archive {
+            Some((archive, metadata)) => (Some(archive), Some(metadata)),
             None => (None, None),
         };
         let store = Rc::new(match base {
@@ -200,8 +206,19 @@ impl NodeRuntime {
         tracing::debug!(elapsed = ?bundle_started.elapsed(), "loaded actor bundle");
 
         let state_started = Instant::now();
-        let initial = match prepared_metadata {
-            Some(metadata) => initialize_prepared_state(&config, &store, &bundle, metadata)?,
+        let (chain_id, block_gas_limit) = match &metadata {
+            Some(ArchiveMetadata::Checkpoint(metadata)) => {
+                (metadata.chain_id, metadata.block_gas_limit)
+            }
+            _ => (config.chain_id(), config.block_gas_limit()),
+        };
+        let initial = match metadata {
+            Some(ArchiveMetadata::Prepared(metadata)) => {
+                initialize_prepared_state(&config, &store, &bundle, metadata)?
+            }
+            Some(ArchiveMetadata::Checkpoint(metadata)) => {
+                initialize_checkpoint(&config, &store, &bundle, metadata)?
+            }
             None => {
                 let genesis = create_genesis(&store, &bundle, config.genesis_accounts())?;
                 let epoch = i64::try_from(config.genesis_block_number()).map_err(|_| {
@@ -233,7 +250,7 @@ impl NodeRuntime {
             .ok_or_else(|| NodeError::Runtime("initial timestamp has no successor".into()))?;
 
         let mut network = NetworkConfig::new(config.network_version());
-        network.chain_id(ChainID::from(config.chain_id())).override_actors(bundle.root);
+        network.chain_id(ChainID::from(chain_id)).override_actors(bundle.root);
         let engine_started = Instant::now();
         let engine_pool = EnginePool::new((&network).into())
             .map_err(|error| NodeError::Runtime(error.to_string()))?;
@@ -256,10 +273,10 @@ impl NodeRuntime {
         drop(engine);
 
         let initial_hash = synthetic_genesis_hash(
-            config.chain_id(),
+            chain_id,
             initial.block_number,
             initial.timestamp,
-            config.block_gas_limit(),
+            block_gas_limit,
             initial.base_fee_per_gas,
             &initial.current_root,
         );
@@ -269,7 +286,7 @@ impl NodeRuntime {
             number: initial.block_number,
             state_root: ethereum_state_root(&initial.current_root),
             timestamp: initial.timestamp,
-            gas_limit: config.block_gas_limit(),
+            gas_limit: block_gas_limit,
             gas_used: 0,
             base_fee_per_gas: initial.base_fee_per_gas,
             transactions: Vec::new(),
@@ -302,7 +319,7 @@ impl NodeRuntime {
             bundle,
             prefunded_accounts: initial.accounts,
             genesis_block_number: initial.block_number,
-            block_gas_limit: config.block_gas_limit(),
+            block_gas_limit,
             base_fee_per_gas: initial.base_fee_per_gas,
             blocks: vec![CanonicalBlock {
                 block: initial_block,
@@ -397,6 +414,27 @@ impl NodeRuntime {
 
     pub(crate) fn state_roots(&self) -> FilecoinStateRoots {
         FilecoinStateRoots { prepared: self.prepared_root, current: self.current_root }
+    }
+
+    pub(crate) fn export_state(&self) -> Result<File, NodeError> {
+        let head = self.blocks.last().expect("genesis exists");
+        let metadata = CheckpointMetadata {
+            state_root: self.current_root,
+            bundle_root: self.bundle.root,
+            network_version: self.network.network_version.into(),
+            chain_id: self.chain_id(),
+            block_gas_limit: self.block_gas_limit,
+            epoch: head.native.height,
+            timestamp: head.block.timestamp,
+            base_fee_per_gas: self.base_fee_per_gas,
+            accounts: self.prefunded_accounts.iter().map(|account| account.ethereum.0.0).collect(),
+        };
+        write_checkpoint(self.store.as_ref(), &metadata)
+            .map_err(|error| NodeError::Runtime(format!("failed to export state: {error:#}")))
+    }
+
+    pub(crate) const fn block_gas_limit(&self) -> u64 {
+        self.block_gas_limit
     }
 
     pub(crate) fn accounts(&self) -> Vec<EthAddress> {
@@ -1589,15 +1627,79 @@ impl NodeRuntime {
     }
 }
 
-fn load_prepared_state(path: &std::path::Path) -> Result<PreparedInput, NodeError> {
-    let archive = ForestCar::open(path).map_err(|error| NodeError::PreparedState {
+fn load_state_archive(path: &Path) -> Result<(ForestCar, ArchiveMetadata), NodeError> {
+    let invalid = |error: anyhow::Error| NodeError::PreparedState {
         path: path.to_path_buf(),
-        detail: error.to_string(),
-    })?;
-    let metadata = validate_prepared_archive(&archive, archive.roots()).map_err(|error| {
-        NodeError::PreparedState { path: path.to_path_buf(), detail: error.to_string() }
-    })?;
-    Ok(PreparedInput { archive, metadata })
+        detail: format!("{error:#}"),
+    };
+    let archive = ForestCar::open(path).map_err(|error| invalid(error.into()))?;
+    let metadata = match read_checkpoint(&archive).map_err(invalid)? {
+        Some(checkpoint) => ArchiveMetadata::Checkpoint(checkpoint),
+        None => ArchiveMetadata::Prepared(
+            validate_prepared_archive(&archive, archive.roots())
+                .map_err(|error| invalid(error.into()))?,
+        ),
+    };
+    Ok((archive, metadata))
+}
+
+fn initialize_checkpoint(
+    config: &NodeConfig,
+    store: &Rc<RuntimeBlockstore>,
+    bundle: &BundleArtifacts,
+    metadata: CheckpointMetadata,
+) -> Result<InitialState, NodeError> {
+    let invalid = |detail| prepared_configuration_error(config, detail);
+    let network_version = u32::from(config.network_version());
+    if metadata.network_version != network_version {
+        return Err(invalid(format!(
+            "checkpoint network version {} does not match node network version {network_version}",
+            metadata.network_version
+        )));
+    }
+    if metadata.bundle_root != bundle.root {
+        return Err(invalid(format!(
+            "checkpoint actor bundle {} does not match configured bundle {}",
+            metadata.bundle_root, bundle.root
+        )));
+    }
+    if metadata.chain_id == 0 || metadata.block_gas_limit == 0 {
+        return Err(invalid("checkpoint chain ID and block gas limit must be nonzero".into()));
+    }
+    let block_number = u64::try_from(metadata.epoch)
+        .map_err(|_| invalid("checkpoint epoch must be nonnegative".into()))?;
+    let tree = StateTree::new_from_root(store, &metadata.state_root)
+        .map_err(|error| invalid(format!("invalid checkpoint state tree: {error:#}")))?;
+    if tree.get_actor(98).map_err(|error| invalid(error.to_string()))?.is_some() {
+        return Err(invalid("checkpoint state tree contains reserved actor f098".into()));
+    }
+    let system = tree
+        .get_actor(0)
+        .map_err(|error| invalid(error.to_string()))?
+        .ok_or_else(|| invalid("checkpoint state tree is missing the System actor".into()))?;
+    let (manifest,) = store
+        .get_cbor::<(Cid,)>(&system.state)
+        .map_err(|error| invalid(format!("invalid checkpoint System actor state: {error:#}")))?
+        .ok_or_else(|| invalid("checkpoint System actor state block is missing".into()))?;
+    if manifest != bundle.manifest_data {
+        return Err(invalid(format!(
+            "checkpoint System actor manifest {manifest} does not match bundle manifest {}",
+            bundle.manifest_data
+        )));
+    }
+    Ok(InitialState {
+        prepared_root: None,
+        current_root: metadata.state_root,
+        block_number,
+        epoch: metadata.epoch,
+        timestamp: metadata.timestamp,
+        base_fee_per_gas: metadata.base_fee_per_gas,
+        accounts: metadata
+            .accounts
+            .into_iter()
+            .map(|address| PrefundedAccount { ethereum: EthAddress::from(address) })
+            .collect(),
+    })
 }
 
 fn initialize_prepared_state(

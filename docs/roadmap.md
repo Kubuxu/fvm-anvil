@@ -31,7 +31,8 @@ prepared ForestCAR. Restart must recover the same current root and canonical pro
 fail clearly; partial publication must not be accepted. Keep process controls distinct from
 chain-visible snapshots.
 
-See the [prepared-state reference](press.md) for the current nonpersistent import boundary.
+The [live checkpoint](press.md#exporting-a-running-node) saves adopted state on demand, but does
+not persist canonical history or automatically recover a running chain.
 
 ## Deferred extensions and scope limits
 

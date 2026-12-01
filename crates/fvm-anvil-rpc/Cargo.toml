@@ -23,13 +23,15 @@ anvil-rpc.workspace = true
 anvil-server = { workspace = true, default-features = false }
 async-trait.workspace = true
 axum.workspace = true
+bytes.workspace = true
 futures.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
 tower-http.workspace = true
 base64 = "0.22"
 cid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tracing.workspace = true
 
 
 [dev-dependencies]

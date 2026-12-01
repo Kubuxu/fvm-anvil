@@ -17,13 +17,17 @@ use alloy_signer_local::{
     coins_bip39::{English, Mnemonic},
 };
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{ArgAction, Parser, ValueEnum};
+use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use fvm_anvil_node::{
     ActorBundle, DEFAULT_BASE_FEE_PER_GAS, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
     DEFAULT_GENESIS_BLOCK_NUMBER, DEFAULT_GENESIS_TIMESTAMP, DEFAULT_PREFUNDED_BALANCE_FIL,
     GenesisAccount, NodeConfig, NodeHandle, NodeService,
 };
-use fvm_anvil_rpc::{RpcService, ServerConfig, rpc_router};
+use fvm_anvil_rpc::{RpcService, STATE_EXPORT_HEADER, STATE_EXPORT_PATH, ServerConfig, rpc_router};
+use fvm_anvil_state::{
+    ForestCar,
+    checkpoint::{CheckpointMetadata, read_checkpoint},
+};
 use rand_08::{SeedableRng, rngs::StdRng};
 use serde::Serialize;
 
@@ -53,7 +57,7 @@ impl ColorChoice {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "fvm-anvil", version, about)]
+#[command(name = "fvm-anvil", version, about, args_conflicts_with_subcommands = true)]
 struct Cli {
     /// Address on which the JSON-RPC server listens.
     #[arg(long, env = "ANVIL_IP_ADDR", default_value_t = DEFAULT_HOST)]
@@ -99,7 +103,7 @@ struct Cli {
     #[arg(long, value_name = "ADDRESS:AMOUNT", num_args = 1..)]
     fund_accounts: Vec<String>,
 
-    /// EIP-155 chain ID fixed at genesis.
+    /// EIP-155 chain ID fixed at genesis; checkpoints keep their recorded chain ID.
     #[arg(
         long,
         visible_alias = "chain",
@@ -109,8 +113,9 @@ struct Cli {
     chain_id: u64,
 
     /// Filecoin network version: 28 (actors v18) or 29 (actors v19).
-    #[arg(long, default_value_t = 28, value_parser = parse_network_version)]
-    network_version: u32,
+    /// Defaults to the checkpoint's version, or 28 for other starts.
+    #[arg(long, value_parser = parse_network_version)]
+    network_version: Option<u32>,
 
     /// Timestamp of the synthetic genesis block.
     #[arg(long, default_value_t = DEFAULT_GENESIS_TIMESTAMP, conflicts_with = "state")]
@@ -120,7 +125,7 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_GENESIS_BLOCK_NUMBER, conflicts_with = "state")]
     number: u64,
 
-    /// Filecoin block gas limit exposed through Ethereum RPC.
+    /// Filecoin block gas limit exposed through Ethereum RPC; checkpoints keep their recorded limit.
     #[arg(
         long,
         visible_alias = "block-gas-limit",
@@ -160,8 +165,8 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     actor_bundle: Option<PathBuf>,
 
-    /// Prepared Press state archive to use as the initial Filecoin state.
-    #[arg(long, value_name = "PRESS_ARCHIVE")]
+    /// Prepared Press archive or fvm-anvil checkpoint to load at startup.
+    #[arg(long, value_name = "ARCHIVE")]
     state: Option<PathBuf>,
 
     /// CORS allow-origin header value.
@@ -191,6 +196,23 @@ struct Cli {
     /// Increase runtime diagnostic verbosity.
     #[arg(long, short, action = ArgAction::Count)]
     verbosity: u8,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Export the current state of a running node to a new checkpoint file.
+    ExportState {
+        /// HTTP RPC URL of the running node.
+        #[arg(long, default_value = "http://127.0.0.1:8545")]
+        rpc_url: url::Url,
+
+        /// Destination archive path; an existing file is never overwritten.
+        #[arg(long, value_name = "PATH")]
+        output: PathBuf,
+    },
 }
 
 struct DevelopmentWallet {
@@ -216,7 +238,7 @@ struct AppConfig {
     listen_addr: SocketAddr,
     node: NodeConfig,
     server: ServerConfig,
-    wallet: DevelopmentWallet,
+    wallet: Option<DevelopmentWallet>,
     genesis_accounts: Vec<GenesisAccount>,
     mining: MiningMode,
     config_out: Option<PathBuf>,
@@ -227,28 +249,44 @@ impl TryFrom<Cli> for AppConfig {
     type Error = anyhow::Error;
 
     fn try_from(cli: Cli) -> Result<Self> {
+        let checkpoint = cli.state.as_deref().map(load_checkpoint).transpose()?.flatten();
+        let checkpoint = checkpoint.as_ref();
+        let network_version = match (cli.network_version, checkpoint) {
+            (Some(version), Some(checkpoint)) if version != checkpoint.network_version => bail!(
+                "--network-version {version} does not match checkpoint network version {}",
+                checkpoint.network_version
+            ),
+            (_, Some(checkpoint)) => checkpoint.network_version,
+            (version, None) => version.unwrap_or(28),
+        };
         let actor_bundle = match &cli.actor_bundle {
             Some(path) => ActorBundle::local(path).context("invalid local actor bundle")?,
             None => ActorBundle::Official,
         };
-        let wallet = development_wallet(&cli)?;
-        let default_balance = whole_fil(cli.balance)?;
-        let mut genesis_accounts = wallet
-            .signers
-            .iter()
-            .map(|signer| GenesisAccount::new(signer.address(), default_balance))
-            .collect::<Vec<_>>();
-        for account in &cli.fund_accounts {
-            let account = parse_funded_account(account)?;
-            if let Some(existing) = genesis_accounts
-                .iter_mut()
-                .find(|existing| existing.ethereum() == account.ethereum())
-            {
-                *existing = account;
-            } else {
-                genesis_accounts.push(account);
+        // Checkpoint accounts come from the archive and are not re-funded or assigned new keys.
+        let (wallet, genesis_accounts) = if checkpoint.is_some() {
+            (None, Vec::new())
+        } else {
+            let wallet = development_wallet(&cli)?;
+            let default_balance = whole_fil(cli.balance)?;
+            let mut genesis_accounts = wallet
+                .signers
+                .iter()
+                .map(|signer| GenesisAccount::new(signer.address(), default_balance))
+                .collect::<Vec<_>>();
+            for account in &cli.fund_accounts {
+                let account = parse_funded_account(account)?;
+                if let Some(existing) = genesis_accounts
+                    .iter_mut()
+                    .find(|existing| existing.ethereum() == account.ethereum())
+                {
+                    *existing = account;
+                } else {
+                    genesis_accounts.push(account);
+                }
             }
-        }
+            (Some(wallet), genesis_accounts)
+        };
 
         let mining = match cli.block_time {
             Some(seconds) => MiningMode::Interval { seconds, mixed: cli.mixed_mining },
@@ -257,7 +295,7 @@ impl TryFrom<Cli> for AppConfig {
         };
         let node = NodeConfig::new(cli.chain_id, actor_bundle)
             .context("invalid node configuration")?
-            .with_network_version(cli.network_version.into())
+            .with_network_version(network_version.into())
             .context("invalid network version")?;
         let actor_bundle_cache =
             if cli.actor_bundle.is_none() { default_actor_bundle_cache_path(&node) } else { None };
@@ -292,6 +330,12 @@ impl TryFrom<Cli> for AppConfig {
             quiet: cli.quiet,
         })
     }
+}
+
+fn load_checkpoint(path: &Path) -> Result<Option<CheckpointMetadata>> {
+    let archive = ForestCar::open(path)
+        .with_context(|| format!("failed to open state archive {}", path.display()))?;
+    read_checkpoint(&archive).with_context(|| format!("invalid state archive {}", path.display()))
 }
 
 fn development_wallet(cli: &Cli) -> Result<DevelopmentWallet> {
@@ -418,8 +462,7 @@ fn initialize_tracing(quiet: bool, color: ColorChoice, verbosity: u8) {
         .try_init();
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
     let quiet = cli.quiet;
     initialize_tracing(quiet, cli.color, cli.verbosity);
@@ -427,11 +470,17 @@ async fn main() -> ExitCode {
         tracing::warn!("--mnemonic-seed-unsafe produces insecure test keys");
     }
 
-    let result = async {
-        let config = AppConfig::try_from(cli)?;
-        run(config).await
-    }
-    .await;
+    let result = if let Some(Command::ExportState { rpc_url, output }) = cli.command {
+        export_state(&rpc_url, &output)
+    } else {
+        AppConfig::try_from(cli).and_then(|config| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("failed to start async runtime")?
+                .block_on(run(config))
+        })
+    };
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -442,6 +491,48 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn export_state(rpc_url: &url::Url, output: &Path) -> Result<()> {
+    if !matches!(rpc_url.scheme(), "http" | "https") {
+        bail!("--rpc-url must use HTTP or HTTPS");
+    }
+    let endpoint = rpc_url.join(STATE_EXPORT_PATH).context("invalid state export URL")?;
+    match output.symlink_metadata() {
+        Ok(_) => bail!("output already exists: {}", output.display()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("failed to inspect {}", output.display()));
+        }
+    }
+    let parent =
+        output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("failed to create a temporary file in {}", parent.display()))?;
+    let agent =
+        ureq::Agent::new_with_config(ureq::Agent::config_builder().max_redirects(0).build());
+    let response = agent
+        .post(endpoint.as_str())
+        .header(STATE_EXPORT_HEADER, "1")
+        .send_empty()
+        .context("state export request failed")?;
+    if response.status() != axum::http::StatusCode::OK {
+        bail!("state export returned HTTP {}", response.status());
+    }
+    let body = response.into_body();
+    if body.mime_type() != Some("application/octet-stream") {
+        bail!("state export did not return an archive");
+    }
+    let length = body.content_length().context("state export did not return a content length")?;
+    let written = io::copy(&mut body.into_reader(), file.as_file_mut())
+        .context("failed to download state archive")?;
+    if written != length {
+        bail!("incomplete state archive: received {written} of {length} bytes");
+    }
+    file.as_file().sync_all().context("failed to sync state archive")?;
+    file.persist_noclobber(output)
+        .with_context(|| format!("failed to publish state archive to {}", output.display()))?;
+    Ok(())
 }
 
 async fn run(config: AppConfig) -> Result<()> {
@@ -455,8 +546,6 @@ async fn run(config: AppConfig) -> Result<()> {
         config_out,
         quiet,
     } = config;
-    let chain_id = node.chain_id();
-    let block_gas_limit = node.block_gas_limit();
     let network_version = u32::from(node.network_version());
     let actor_bundle_version = node.actor_bundle_version();
 
@@ -464,6 +553,8 @@ async fn run(config: AppConfig) -> Result<()> {
     // Binding only after that point ensures invalid genesis or prepared state never exposes RPC.
     let service = NodeService::start(node).context("failed to start node")?;
     let startup = service.startup_info();
+    let chain_id = startup.chain_id();
+    let block_gas_limit = startup.block_gas_limit();
     let actor_bundle_root = startup.actor_bundle_root();
     let state_roots = startup.state_roots();
     let genesis_number = startup.initial_block_number();
@@ -481,7 +572,7 @@ async fn run(config: AppConfig) -> Result<()> {
     let output = StartupOutput {
         accounts: &accounts,
         genesis_accounts: &genesis_accounts,
-        wallet: &wallet,
+        wallet: wallet.as_ref(),
         chain_id,
         network_version,
         actor_bundle_version,
@@ -546,7 +637,7 @@ fn start_interval_mining(
 struct StartupOutput<'a> {
     accounts: &'a [Address],
     genesis_accounts: &'a [GenesisAccount],
-    wallet: &'a DevelopmentWallet,
+    wallet: Option<&'a DevelopmentWallet>,
     chain_id: u64,
     network_version: u32,
     actor_bundle_version: u32,
@@ -567,24 +658,30 @@ fn render_banner(mut writer: impl io::Write, output: &StartupOutput<'_>) -> io::
     writeln!(writer, "Available Accounts")?;
     writeln!(writer, "==================")?;
     for (index, account) in output.accounts.iter().enumerate() {
-        let balance = output
-            .genesis_accounts
-            .iter()
-            .find(|entry| entry.ethereum() == *account)
-            .map_or(U256::ZERO, GenesisAccount::balance);
-        writeln!(writer, "({index}) {account} ({balance} attoFIL)")?;
+        if output.wallet.is_some() {
+            let balance = output
+                .genesis_accounts
+                .iter()
+                .find(|entry| entry.ethereum() == *account)
+                .map_or(U256::ZERO, GenesisAccount::balance);
+            writeln!(writer, "({index}) {account} ({balance} attoFIL)")?;
+        } else {
+            writeln!(writer, "({index}) {account}")?;
+        }
     }
-    writeln!(writer)?;
-    writeln!(writer, "Private Keys")?;
-    writeln!(writer, "==================")?;
-    for (index, signer) in output.wallet.signers.iter().enumerate() {
-        writeln!(writer, "({index}) {}", signer.to_bytes())?;
+    if let Some(wallet) = output.wallet {
+        writeln!(writer)?;
+        writeln!(writer, "Private Keys")?;
+        writeln!(writer, "==================")?;
+        for (index, signer) in wallet.signers.iter().enumerate() {
+            writeln!(writer, "({index}) {}", signer.to_bytes())?;
+        }
+        writeln!(writer)?;
+        writeln!(writer, "Wallet")?;
+        writeln!(writer, "==================")?;
+        writeln!(writer, "Mnemonic: {}", wallet.mnemonic)?;
+        writeln!(writer, "Derivation path: {}", wallet.derivation_path)?;
     }
-    writeln!(writer)?;
-    writeln!(writer, "Wallet")?;
-    writeln!(writer, "==================")?;
-    writeln!(writer, "Mnemonic: {}", output.wallet.mnemonic)?;
-    writeln!(writer, "Derivation path: {}", output.wallet.derivation_path)?;
     writeln!(writer)?;
     writeln!(writer, "Chain")?;
     writeln!(writer, "==================")?;
@@ -619,7 +716,8 @@ const fn mining_mode_name(mode: MiningMode) -> &'static str {
 struct ConfigFile<'a> {
     available_accounts: Vec<String>,
     private_keys: Vec<String>,
-    wallet: WalletFile<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wallet: Option<WalletFile<'a>>,
     chain_id: u64,
     base_fee: String,
     gas_price: String,
@@ -651,14 +749,14 @@ fn write_config_file(path: &Path, output: &StartupOutput<'_>) -> Result<()> {
         available_accounts: output.accounts.iter().map(ToString::to_string).collect(),
         private_keys: output
             .wallet
-            .signers
-            .iter()
+            .into_iter()
+            .flat_map(|wallet| &wallet.signers)
             .map(|signer| signer.to_bytes().to_string())
             .collect(),
-        wallet: WalletFile {
-            mnemonic: &output.wallet.mnemonic,
-            derivation_path: &output.wallet.derivation_path,
-        },
+        wallet: output.wallet.map(|wallet| WalletFile {
+            mnemonic: &wallet.mnemonic,
+            derivation_path: &wallet.derivation_path,
+        }),
         chain_id: output.chain_id,
         base_fee: output.base_fee_per_gas.to_string(),
         gas_price: output.base_fee_per_gas.saturating_add(1).to_string(),
@@ -727,7 +825,7 @@ mod tests {
         assert_eq!(config.node.actor_bundle(), &ActorBundle::Official);
         assert_eq!(config.node.genesis_accounts().len(), DEFAULT_ACCOUNTS as usize);
         assert_eq!(
-            config.wallet.signers[0].address(),
+            config.wallet.as_ref().unwrap().signers[0].address(),
             config.node.genesis_accounts()[0].ethereum()
         );
         assert_eq!(config.mining, MiningMode::Instant);
@@ -782,10 +880,22 @@ mod tests {
 
     #[test]
     fn prepared_state_is_genesis_time_configuration() {
-        let cli = Cli::try_parse_from(["fvm-anvil", "--state", "prepared.press.car.zst"]).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("prepared.press.car.zst");
+        let root = "bafkqaaa".parse().unwrap(); // Empty raw block with an identity multihash.
+        let mut writer =
+            fvm_anvil_state::forest_car::ForestCarWriter::create(&path, &[root]).unwrap();
+        writer.write_block(&root, b"").unwrap();
+        writer.finish().unwrap();
+        let cli = Cli::try_parse_from([
+            std::ffi::OsStr::new("fvm-anvil"),
+            std::ffi::OsStr::new("--state"),
+            path.as_os_str(),
+        ])
+        .unwrap();
         let config = AppConfig::try_from(cli).unwrap();
 
-        assert_eq!(config.node.prepared_state(), Some(Path::new("prepared.press.car.zst")));
+        assert_eq!(config.node.prepared_state(), Some(path.as_path()));
         let error = Cli::try_parse_from([
             "fvm-anvil",
             "--state",
@@ -867,7 +977,7 @@ mod tests {
         let output = StartupOutput {
             accounts: &accounts,
             genesis_accounts: &config.genesis_accounts,
-            wallet: &config.wallet,
+            wallet: config.wallet.as_ref(),
             chain_id: config.node.chain_id(),
             network_version: u32::from(config.node.network_version()),
             actor_bundle_version: config.node.actor_bundle_version(),

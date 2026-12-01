@@ -2598,12 +2598,16 @@ dependencies = [
  "clap",
  "fvm-anvil-node",
  "fvm-anvil-rpc",
+ "fvm-anvil-state",
  "rand 0.8.7",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ureq",
+ "url",
 ]
 
 [[package]]
@@ -2661,6 +2665,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "cid",
  "futures",
  "fvm-anvil-node",
@@ -2669,6 +2674,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tower-http",
+ "tracing",
 ]
 
 [[package]]

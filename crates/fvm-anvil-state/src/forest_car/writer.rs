@@ -8,14 +8,14 @@
 
 use std::{
     cmp,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use cid::Cid;
 use fvm_ipld_car::CarHeader;
+use tempfile::TempPath;
 use thiserror::Error;
 
 use super::PositionedFile;
@@ -32,7 +32,6 @@ const INDEX_FRAME_DATA_MAX: u64 = 512 * 1024 * 1024;
 const INDEX_V1: u64 = 0xdead_beef + 1;
 const EMPTY: u64 = u64::MAX;
 const SKIP_MAGIC: [u8; 4] = [0x50, 0x2a, 0x4d, 0x18];
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 const IO_BUFFER: usize = 64 * 1024;
 
@@ -85,66 +84,64 @@ pub enum ForestCarWriterError {
 
 pub type Result<T, E = ForestCarWriterError> = std::result::Result<T, E>;
 
-#[derive(Default)]
-struct ScratchCleanup {
-    paths: Vec<PathBuf>,
-}
-
-impl ScratchCleanup {
-    fn create(&mut self, parent: &Path, stem: &str, kind: &str) -> io::Result<(PathBuf, File)> {
-        let (path, file) = create_scratch(parent, stem, kind)?;
-        self.paths.push(path.clone());
-        Ok((path, file))
-    }
-
-    fn disarm(&mut self) {
-        self.paths.clear();
-    }
-}
-
-impl Drop for ScratchCleanup {
-    fn drop(&mut self) {
-        for path in &self.paths {
-            let _ = fs::remove_file(path);
-        }
-    }
+struct Publication {
+    destination: PathBuf,
+    temporary: TempPath,
 }
 
 /// A synchronous, bounded-memory encoder for Forest-compatible ForestCAR files.
 pub struct ForestCarWriter {
-    output_path: PathBuf,
-    output_temp_path: PathBuf,
-    entries_path: PathBuf,
-    merge_path: PathBuf,
-    frame_path: PathBuf,
-    index_path: PathBuf,
     output: File,
     entries: BufWriter<File>,
+    merge: File,
+    index: File,
     frame: Option<FrameEncoder>,
     frame_offset: u64,
     frame_has_blocks: bool,
-    committed: bool,
+    publication: Option<Publication>,
 }
 
 impl ForestCarWriter {
     pub fn create(output: impl AsRef<Path>, roots: &[Cid]) -> Result<Self> {
+        Self::new(Some(output.as_ref()), roots)
+    }
+
+    pub(crate) fn temporary(roots: &[Cid]) -> Result<Self> {
+        Self::new(None, roots)
+    }
+
+    fn new(destination: Option<&Path>, roots: &[Cid]) -> Result<Self> {
         if roots.is_empty() {
             return Err(ForestCarWriterError::NoRoots);
         }
-        let output_path = output.as_ref().to_path_buf();
-        let parent = output_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let stem = output_path.file_name().and_then(|name| name.to_str()).unwrap_or("forest.car");
-        let mut cleanup = ScratchCleanup::default();
-        let (output_temp_path, output_file) = cleanup.create(parent, stem, "output")?;
-        let (entries_path, entries) = cleanup.create(parent, stem, "entries")?;
-        let (merge_path, _) = cleanup.create(parent, stem, "merge")?;
-        let (frame_path, frame_file) = cleanup.create(parent, stem, "frame")?;
-        let (index_path, _) = cleanup.create(parent, stem, "index")?;
+        let temp_dir;
+        let parent = match destination {
+            Some(path) => path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+            None => {
+                temp_dir = std::env::temp_dir();
+                &temp_dir
+            }
+        };
+        let (mut output, publication) = match destination {
+            Some(path) => {
+                let (file, temporary) = tempfile::Builder::new()
+                    .prefix(".forestcar-")
+                    .make_in(parent, |path| {
+                        OpenOptions::new().read(true).write(true).create_new(true).open(path)
+                    })?
+                    .into_parts();
+                (file, Some(Publication { destination: path.to_owned(), temporary }))
+            }
+            None => (tempfile::tempfile_in(parent)?, None),
+        };
+        let entries = tempfile::tempfile_in(parent)?;
+        let merge = tempfile::tempfile_in(parent)?;
+        let frame_file = tempfile::tempfile_in(parent)?;
+        let index = tempfile::tempfile_in(parent)?;
 
-        let mut output = output_file;
         let header = CarHeader::from(roots.to_vec());
         let encoded = fvm_ipld_encoding::to_vec(&header)
             .map_err(|error| ForestCarWriterError::Header(error.to_string()))?;
@@ -158,22 +155,16 @@ impl ForestCarWriter {
         let frame_offset = output.stream_position()?;
         let frame = new_frame_encoder(frame_file)?;
 
-        let writer = Self {
-            output_path,
-            output_temp_path,
-            entries_path,
-            merge_path,
-            frame_path,
-            index_path,
+        Ok(Self {
             output,
             entries: BufWriter::with_capacity(IO_BUFFER, entries),
+            merge,
+            index,
             frame: Some(frame),
             frame_offset,
             frame_has_blocks: false,
-            committed: false,
-        };
-        cleanup.disarm();
-        Ok(writer)
+            publication,
+        })
     }
 
     pub fn write_block(&mut self, cid: &Cid, data: &[u8]) -> Result<()> {
@@ -197,21 +188,25 @@ impl ForestCarWriter {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<()> {
+    pub fn finish(self) -> Result<()> {
+        self.finish_into_file().map(drop)
+    }
+
+    pub(crate) fn finish_into_file(mut self) -> Result<File> {
         if self.frame_has_blocks {
             self.flush_frame()?;
         }
         self.entries.flush()?;
         self.entries.get_ref().sync_all()?;
         let entry_count = self.entries.get_ref().metadata()?.len() / RECORD_LEN;
-        sort_records(self.entries.get_mut(), &self.merge_path, entry_count)?;
+        sort_records(self.entries.get_mut(), &mut self.merge, entry_count)?;
         let (unique, collisions) = count_records(self.entries.get_mut(), entry_count)?;
         let initial_buckets = initial_width(unique)?;
         let (logical_len, longest_distance) = self.build_index(entry_count, initial_buckets)?;
-        patch_index_header(&mut self.index_file()?, longest_distance, collisions, initial_buckets)?;
+        patch_index_header(&mut self.index, longest_distance, collisions, initial_buckets)?;
 
         let index_start = self.output.stream_position()?;
-        copy_index_frames(&mut self.index_file()?, logical_len, &mut self.output)?;
+        copy_index_frames(&mut self.index, logical_len, &mut self.output)?;
         self.output.write_all(&SKIP_MAGIC)?;
         self.output.write_all(&8_u32.to_le_bytes())?;
         self.output.write_all(
@@ -221,10 +216,13 @@ impl ForestCarWriter {
                 .to_le_bytes(),
         )?;
         self.output.sync_all()?;
-        fs::rename(&self.output_temp_path, &self.output_path)?;
-        sync_parent(&self.output_path)?;
-        self.committed = true;
-        Ok(())
+        if let Some(Publication { destination, temporary }) = self.publication {
+            temporary.persist(&destination).map_err(|error| error.error)?;
+            sync_parent(&destination)?;
+        } else {
+            self.output.rewind()?;
+        }
+        Ok(self.output)
     }
 
     fn frame_len(&mut self) -> Result<u64> {
@@ -249,13 +247,8 @@ impl ForestCarWriter {
         Ok(())
     }
 
-    fn index_file(&self) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).open(&self.index_path)
-    }
-
     fn build_index(&mut self, entry_count: u64, initial_buckets: u64) -> Result<(u64, u64)> {
-        let mut index = self.index_file()?;
-        index.set_len(0)?;
+        let index = &mut self.index;
         index.write_all(&INDEX_V1.to_le_bytes())?;
         index.write_all(&[0; 24])?;
         let entries = self.entries.get_mut();
@@ -272,18 +265,18 @@ impl ForestCarWriter {
             previous = Some(record);
             let ideal = ideal_slot(record.0, initial_buckets);
             while written_slots < ideal {
-                write_empty(&mut index)?;
+                write_empty(index)?;
                 written_slots += 1;
             }
             longest_distance = cmp::max(longest_distance, written_slots - ideal);
-            write_record(&mut index, record)?;
+            write_record(index, record)?;
             written_slots += 1;
         }
         while written_slots < initial_buckets {
-            write_empty(&mut index)?;
+            write_empty(index)?;
             written_slots += 1;
         }
-        write_empty(&mut index)?;
+        write_empty(index)?;
         let logical_len = INDEX_PREFIX_LEN
             .checked_add(
                 written_slots
@@ -297,17 +290,6 @@ impl ForestCarWriter {
     }
 }
 
-impl Drop for ForestCarWriter {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.output_temp_path);
-        }
-        for path in [&self.entries_path, &self.merge_path, &self.frame_path, &self.index_path] {
-            let _ = fs::remove_file(path);
-        }
-    }
-}
-
 fn new_frame_encoder(file: File) -> io::Result<FrameEncoder> {
     zstd::stream::write::Encoder::new(
         CountingWriter::new(BufWriter::with_capacity(IO_BUFFER, file)),
@@ -315,20 +297,7 @@ fn new_frame_encoder(file: File) -> io::Result<FrameEncoder> {
     )
 }
 
-fn create_scratch(parent: &Path, stem: &str, kind: &str) -> io::Result<(PathBuf, File)> {
-    for _ in 0..1024 {
-        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".{stem}.{}.{}.{}.tmp", std::process::id(), id, kind));
-        match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate ForestCAR scratch file"))
-}
-
-fn sort_records(file: &mut File, merge_path: &Path, records: u64) -> Result<()> {
+fn sort_records(file: &mut File, merge: &mut File, records: u64) -> Result<()> {
     let records_per_run =
         u64::try_from(SORT_MEMORY / RECORD_LEN as usize).expect("constant fits u64");
     let mut start = 0_u64;
@@ -349,20 +318,20 @@ fn sort_records(file: &mut File, merge_path: &Path, records: u64) -> Result<()> 
 
     let mut run_len = records_per_run;
     while run_len < records {
-        let mut output =
-            OpenOptions::new().read(true).write(true).truncate(true).open(merge_path)?;
+        merge.rewind()?;
+        merge.set_len(0)?;
         let mut pair_start = 0_u64;
         while pair_start < records {
             let left_end = cmp::min(pair_start + run_len, records);
             let right_end = cmp::min(left_end + run_len, records);
-            merge_pair(file, &mut output, pair_start, left_end, left_end, right_end)?;
+            merge_pair(file, merge, pair_start, left_end, left_end, right_end)?;
             pair_start = right_end;
         }
-        output.sync_all()?;
+        merge.sync_all()?;
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;
-        output.seek(SeekFrom::Start(0))?;
-        io::copy(&mut output, file)?;
+        merge.rewind()?;
+        io::copy(merge, file)?;
         run_len = run_len.checked_mul(2).ok_or(ForestCarWriterError::TooLarge("sort run"))?;
     }
     file.seek(SeekFrom::Start(0))?;
@@ -543,6 +512,8 @@ fn sync_parent(_: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::forest_car::ForestCar;
     use fvm_ipld_blockstore::Blockstore;
@@ -627,8 +598,8 @@ mod tests {
         for value in (0_u64..40).rev() {
             write_record(&mut input, (value % 7, value)).unwrap();
         }
-        let merge = tempfile::NamedTempFile::new().unwrap();
-        sort_records(&mut input, merge.path(), 40).unwrap();
+        let mut merge = tempfile::tempfile().unwrap();
+        sort_records(&mut input, &mut merge, 40).unwrap();
 
         let mut previous = None;
         for _ in 0..40 {

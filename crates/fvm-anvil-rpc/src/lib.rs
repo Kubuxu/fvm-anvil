@@ -19,7 +19,7 @@ use fvm_anvil_node::{BlockSelector, LogFilter, NodeError, NodeHandle};
 use serde_json::{Value, json};
 
 pub use anvil_server::{ServerConfig, http_router};
-pub use transport::rpc_router;
+pub use transport::{STATE_EXPORT_HEADER, STATE_EXPORT_PATH, rpc_router};
 pub use wire::{
     AccessListItem, AddressBlockParams, AnvilBytes, AnvilMineParams, AnvilQuantity, BlockParams,
     CallParams, EvmMineParams, FeeHistoryParams, Four, HashBlockParams, LogFilterParams, One,

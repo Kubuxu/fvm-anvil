@@ -175,7 +175,7 @@ impl NodeConfig {
         self
     }
 
-    /// Starts from the prepared Press archive at `path` instead of an empty state tree.
+    /// Starts from a Press archive or saved checkpoint instead of an empty state tree.
     pub fn with_prepared_state(mut self, path: Option<PathBuf>) -> Result<Self, ConfigError> {
         if path.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
             return Err(ConfigError::EmptyPreparedStatePath);

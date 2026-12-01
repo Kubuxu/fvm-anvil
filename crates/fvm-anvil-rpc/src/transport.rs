@@ -1,26 +1,38 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use anvil_rpc::request::RpcMethodCall;
 use anvil_server::RpcHandler;
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{
         DefaultBodyLimit, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use bytes::BytesMut;
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    fs::File,
+    io::AsyncReadExt,
+    sync::{Semaphore, mpsc},
+    task::JoinHandle,
+};
 use tower_http::cors::CorsLayer;
 
 use crate::{RpcService, ServerConfig, native};
 
-/// Ethereum/Anvil HTTP plus Lotus-compatible HTTP and WebSocket `/rpc/v1`.
+/// HTTP path for the state export endpoint.
+pub const STATE_EXPORT_PATH: &str = "/state/export";
+/// Required request header for state export; its value must be `1`.
+pub const STATE_EXPORT_HEADER: &str = "x-fvm-anvil-state-export";
+
+/// Ethereum/Anvil HTTP, Lotus-compatible HTTP and WebSocket `/rpc/v1`, and state export.
 pub fn rpc_router(config: ServerConfig, service: RpcService) -> Router {
     let mut native_router = Router::new()
         .route("/rpc/v1", post(http).get(upgrade))
@@ -37,7 +49,71 @@ pub fn rpc_router(config: ServerConfig, service: RpcService) -> Router {
     if config.no_request_size_limit {
         native_router = native_router.layer(DefaultBodyLimit::disable());
     }
-    anvil_server::http_router(config, service).merge(native_router)
+
+    let export = Router::new()
+        .route(STATE_EXPORT_PATH, post(export_state))
+        .layer(middleware::map_response(no_store))
+        .with_state(ExportState { service: service.clone(), permit: Arc::new(Semaphore::new(1)) });
+    anvil_server::http_router(config, service).merge(native_router).merge(export)
+}
+
+#[derive(Clone)]
+struct ExportState {
+    service: RpcService,
+    permit: Arc<Semaphore>,
+}
+
+async fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn export_state(State(state): State<ExportState>, headers: HeaderMap) -> Response {
+    if headers.get(STATE_EXPORT_HEADER).is_none_or(|value| value != "1") {
+        return (StatusCode::FORBIDDEN, "state export requires X-FVM-Anvil-State-Export: 1")
+            .into_response();
+    }
+    let Ok(permit) = state.permit.try_acquire_owned() else {
+        return (StatusCode::CONFLICT, "a state export is already in progress").into_response();
+    };
+
+    // Admission moves into the worker while it builds the archive and then into the body
+    // so disconnects cannot release it while the worker is still writing.
+    let (file, permit) = match state.service.node.export_state(permit).await {
+        Ok(archive) => archive,
+        Err(error) => {
+            tracing::error!(%error, "failed to build state export");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to build state export")
+                .into_response();
+        }
+    };
+    const CHUNK_SIZE: usize = 64 * 1024;
+    let mut file = File::from_std(file);
+    file.set_max_buf_size(CHUNK_SIZE);
+    let length = match file.metadata().await {
+        Ok(metadata) => metadata.len(),
+        Err(error) => {
+            tracing::error!(%error, "failed to inspect state export");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to inspect state export")
+                .into_response();
+        }
+    };
+    let chunks = futures::stream::try_unfold((file, permit), |(mut file, permit)| async move {
+        let mut bytes = BytesMut::with_capacity(CHUNK_SIZE);
+        if file.read_buf(&mut bytes).await? == 0 {
+            Ok::<_, io::Error>(None)
+        } else {
+            Ok(Some((bytes.freeze(), (file, permit))))
+        }
+    });
+    (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream")),
+            (header::CONTENT_LENGTH, HeaderValue::from(length)),
+        ],
+        Body::from_stream(chunks),
+    )
+        .into_response()
 }
 
 fn error(id: Value, code: i64, message: impl Into<String>) -> Value {

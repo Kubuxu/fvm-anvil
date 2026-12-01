@@ -55,6 +55,31 @@ For source pinning, dependency selection, proxy patches, and public runtime proo
 [Historical PDPVerifier benchmark reports](../benchmarks/pdp-verifier/README.md) live beside their
 runners.
 
+## Exporting a running node
+
+Deploy and configure the application on a running node, then save its state:
+
+```bash
+fvm-anvil export-state --rpc-url http://127.0.0.1:8545 --output app.car.zst
+fvm-anvil --state app.car.zst
+```
+
+The export is a portable ForestCAR checkpoint of the complete adopted FVM state, including
+direct state changes made without mining. It does not need the original Press archive or
+checkpoint. Restore uses the saved chain ID, block gas limit, head number, timestamp, and base
+fee. Use a matching builtin actor bundle; pass `--actor-bundle` again if the node used a custom
+bundle. Restore preserves balances and nonces without reapplying genesis funding, and the archive
+does not contain wallet keys.
+
+The restored head starts a fresh synthetic chain. Earlier blocks, transaction receipts, logs,
+pending transactions, snapshot IDs, and process controls are not restored.
+
+`POST /state/export` is always available and requires `X-FVM-Anvil-State-Export: 1`.
+It does not support CORS, and the header is not authentication. Keep the listener on a
+trusted interface. The worker pauses execution while building one checkpoint at a time;
+the HTTP server then streams the completed archive independently. The CLI does not
+overwrite existing output.
+
 ## Snapshot format
 
 `press` reuses ForestCAR's physical format:
@@ -216,7 +241,8 @@ snapshots/reverts, RPC indexes, and gas diagnostics.
 
 ## Current limitations
 
-- The node's writable overlay and adopted root are not persisted across restarts.
+- The node does not persist the writable overlay or adopted root automatically; use a live
+  checkpoint to explicitly save application state.
 - Recipes must name dynamic EVM callees explicitly; Press does not infer a complete call graph.
 - Selected actors retain their complete state DAG. Workload witnesses and observed-storage pruning
   are not implemented.
@@ -225,6 +251,6 @@ snapshots/reverts, RPC indexes, and gas diagnostics.
   receipts, or Ethereum projections.
 - General native-actor state rewriting is outside the supported patch surface.
 
-Future persistence must keep the prepared ForestCAR immutable and publish the overlay plus adopted
-root atomically. New-actor synthesis requires EAM-created public behavior and actor invariants to be
-specified and tested first.
+Future automatic persistence must keep the prepared ForestCAR immutable and publish the overlay
+plus adopted root atomically. New-actor synthesis requires EAM-created public behavior and actor
+invariants to be specified and tested first.

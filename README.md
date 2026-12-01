@@ -38,6 +38,24 @@ cast balance 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 \
 
 Run `target/release/fvm-anvil --help` for account, genesis, mining, actor-bundle, prepared-state, and server options.
 
+### Save and restore local state
+
+After deploying and configuring your application, save the running node's state:
+
+```bash
+target/release/fvm-anvil export-state --output app.car.zst
+```
+
+Stop the original node or choose a different port, then start from the checkpoint:
+
+```bash
+target/release/fvm-anvil --state app.car.zst
+```
+
+Checkpoints preserve contracts, storage, balances, and nonces, not transaction history.
+See [live state export](docs/press.md#exporting-a-running-node) for actor-bundle requirements
+and listener safety.
+
 ## Curio PDP and fresh FWSS deployment
 
 Follow the [step-by-step Curio/FWSS guide](tests/curio/README.md) to select the tested

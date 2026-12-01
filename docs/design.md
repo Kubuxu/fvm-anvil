@@ -69,6 +69,10 @@ Chain ID, generated accounts, balances, mnemonic and derivation path, additional
 block gas limit, and the selected empty or prepared initial state are immutable genesis-time
 configuration. Explicit `--number`, `--timestamp`, and `--base-fee` values conflict with `--state`.
 
+`--state` also accepts a [live checkpoint](press.md#exporting-a-running-node). A checkpoint
+sets the initial actor state, network version, chain ID, block gas limit, number, timestamp,
+and base fee. It starts a new synthetic history and does not fund development accounts again.
+
 An alternate `--actor-bundle <path>` is a genesis-time choice. Startup trusts the CAR's declared
 root, then loads its manifest and verifies the actor entries required for execution. The user is
 responsible for supplying a bundle compatible with the selected network version and the shared
