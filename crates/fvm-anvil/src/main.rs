@@ -16,7 +16,7 @@ use alloy_signer_local::{
     MnemonicBuilder, PrivateKeySigner,
     coins_bip39::{English, Mnemonic},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use fvm_anvil_node::{
     ActorBundle, DEFAULT_BASE_FEE_PER_GAS, DEFAULT_BLOCK_GAS_LIMIT, DEFAULT_CHAIN_ID,
@@ -67,7 +67,7 @@ struct Cli {
     #[arg(long, short, default_value_t = DEFAULT_PORT, value_parser = parse_port)]
     port: u16,
 
-    /// Number of deterministic development accounts to create.
+    /// Number of development accounts to derive (and fund on a fresh start).
     #[arg(long, short, default_value_t = DEFAULT_ACCOUNTS)]
     accounts: u32,
 
@@ -75,7 +75,7 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_PREFUNDED_BALANCE_FIL)]
     balance: u64,
 
-    /// BIP-39 mnemonic used to derive development accounts.
+    /// BIP-39 mnemonic for development accounts; on checkpoint restore, derived accounts must match.
     #[arg(long, short, conflicts_with_all = ["mnemonic_random", "mnemonic_seed"])]
     mnemonic: Option<String>,
 
@@ -263,9 +263,26 @@ impl TryFrom<Cli> for AppConfig {
             Some(path) => ActorBundle::local(path).context("invalid local actor bundle")?,
             None => ActorBundle::Official,
         };
-        // Checkpoint accounts come from the archive and are not re-funded or assigned new keys.
-        let (wallet, genesis_accounts) = if checkpoint.is_some() {
-            (None, Vec::new())
+        let (wallet, genesis_accounts) = if let Some(checkpoint) = checkpoint {
+            // Recover keys for existing accounts without funding them again.
+            let wallet = if cli.mnemonic.is_some() {
+                ensure!(
+                    (1..=checkpoint.accounts.len()).contains(&(cli.accounts as usize)),
+                    "--accounts must be between 1 and {} to recover a checkpoint wallet",
+                    checkpoint.accounts.len()
+                );
+                let wallet = development_wallet(&cli)?;
+                for (index, signer) in wallet.signers.iter().enumerate() {
+                    ensure!(
+                        checkpoint.accounts.contains(&signer.address().0.0),
+                        "account {index} derived from --mnemonic is not in the checkpoint; check the mnemonic, --derivation-path, and --accounts"
+                    );
+                }
+                Some(wallet)
+            } else {
+                None
+            };
+            (wallet, Vec::new())
         } else {
             let wallet = development_wallet(&cli)?;
             let default_balance = whole_fil(cli.balance)?;
@@ -365,7 +382,10 @@ fn development_wallet(cli: &Cli) -> Result<DevelopmentWallet> {
             .derivation_path(format!("{derivation_path}{index}"))
             .context("invalid account derivation path")?
             .build()
-            .context("failed to derive development account")?;
+            // Mnemonic parser errors can contain words from the input.
+            .map_err(|_| {
+                anyhow!("failed to derive development account {index} from the mnemonic")
+            })?;
         signers.push(signer);
     }
     Ok(DevelopmentWallet { mnemonic, derivation_path, signers })
@@ -658,12 +678,10 @@ fn render_banner(mut writer: impl io::Write, output: &StartupOutput<'_>) -> io::
     writeln!(writer, "Available Accounts")?;
     writeln!(writer, "==================")?;
     for (index, account) in output.accounts.iter().enumerate() {
-        if output.wallet.is_some() {
-            let balance = output
-                .genesis_accounts
-                .iter()
-                .find(|entry| entry.ethereum() == *account)
-                .map_or(U256::ZERO, GenesisAccount::balance);
+        if let Some(entry) =
+            output.genesis_accounts.iter().find(|entry| entry.ethereum() == *account)
+        {
+            let balance = entry.balance();
             writeln!(writer, "({index}) {account} ({balance} attoFIL)")?;
         } else {
             writeln!(writer, "({index}) {account}")?;

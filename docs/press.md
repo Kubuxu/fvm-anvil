@@ -70,8 +70,12 @@ direct state changes made without mining. It does not need the original Press ar
 checkpoint. Restore uses the saved chain ID, block gas limit, head number, timestamp, and base
 fee. Use a matching builtin actor bundle; pass `--actor-bundle` again if the node used a custom
 bundle. Restore preserves balances and nonces without reapplying genesis funding, and the archive
-does not contain wallet keys. Retain the original signing credentials securely and use them
-to sign transactions outside the restored node.
+contains neither the mnemonic nor wallet keys. Without an explicit `--mnemonic`, restore exposes
+no wallet. To recover the original development wallet, pass the saved `--mnemonic` and the
+original `--accounts` and `--derivation-path` if they differ from the defaults. The account count
+must be positive and every derived address must be in the checkpoint's account list, or startup
+fails. `--config-out` then includes the recovered keys and wallet metadata. Treat that file and the
+startup banner as sensitive. Transactions are still signed outside the node.
 
 The restored head starts a fresh synthetic chain. Earlier blocks, transaction receipts, logs,
 pending transactions, snapshot IDs, and process controls are not restored.

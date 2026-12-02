@@ -13,8 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-SENDER = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
-KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+WRONG_MNEMONIC = "test test test test test test test test test test test junk"
 INIT_CODE = "0x600b600c600039600b6000f360005460005260206000f3"
 
 
@@ -65,10 +64,13 @@ def node(binary, bundle, *args):
             process.wait(timeout=10)
 
 
-def cast(url, *args):
-    return subprocess.check_output(
-        ["cast", "send", "--rpc-url", url, "--private-key", KEY, "--json", *args], text=True,
-    ).strip()
+def cast(url, key, *args):
+    result = subprocess.run(
+        ["cast", "send", "--rpc-url", url, "--private-key", key, "--json", *args],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr.replace(key.removeprefix("0x"), "[redacted]")
+    return json.loads(result.stdout)
 
 
 def export(binary, url, path, *, check=True):
@@ -94,6 +96,10 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         seed = Path(directory) / "seed.car.zst"
         saved = Path(directory) / "saved.car.zst"
+        genesis_config = Path(directory) / "genesis.json"
+        walletless_config = Path(directory) / "walletless.json"
+        restored_config = Path(directory) / "restored.json"
+        wallet_args = ("--accounts", "7", "--derivation-path", "m/44'/60'/0'/1")
         with node(
             binary, bundle,
             "--network-version", "28",
@@ -101,9 +107,14 @@ def main():
             "--gas-limit", "8000000000",
             "--block-base-fee-per-gas", "12345",
             "--timestamp", "1000",
+            "--quiet", "--config-out", genesis_config, "--mnemonic-random", *wallet_args,
         ) as url:
             assert export_status_without_header(url) == 403
-            deployment = json.loads(cast(url, "--create", INIT_CODE))
+            genesis = json.loads(genesis_config.read_text())
+            assert len(genesis["private_keys"]) == 7
+            key = genesis["private_keys"][0]
+            sender = genesis["available_accounts"][0]
+            deployment = cast(url, key, "--create", INIT_CODE)
             assert int(deployment["status"], 16) == 1, deployment
             contract = deployment["contractAddress"]
             tx_hash = deployment["transactionHash"]
@@ -111,13 +122,17 @@ def main():
             seeded_root = current_root(url)
             export(binary, url, seed)
 
-        with node(binary, bundle, "--state", seed) as url:
+        with node(binary, bundle, "--state", seed, "--config-out", walletless_config) as url:
+            walletless = json.loads(walletless_config.read_text())
+            assert walletless["available_accounts"] == genesis["available_accounts"]
+            assert walletless["private_keys"] == []
+            assert "wallet" not in walletless
             assert current_root(url) == seeded_root
             assert rpc(url, "eth_call", {"to": contract, "data": "0x"}, "latest") == word(41)
             assert rpc(url, "eth_getTransactionReceipt", tx_hash) is None
             assert rpc(url, "anvil_setStorageAt", contract, "0x0", word(99))
-            rpc(url, "anvil_setBalance", SENDER, "0x100000000000000000")
-            rpc(url, "anvil_setNonce", SENDER, "0x7")
+            rpc(url, "anvil_setBalance", sender, "0x100000000000000000")
+            rpc(url, "anvil_setNonce", sender, "0x7")
             root = current_root(url)
             assert root != seeded_root
             head = rpc(url, "eth_getBlockByNumber", "latest", False)
@@ -126,7 +141,32 @@ def main():
             assert export(binary, url, saved, check=False).returncode != 0
 
         seed.unlink()
-        with node(binary, bundle, "--state", saved) as url:
+        mnemonic = genesis["wallet"]["mnemonic"]
+        rejected_config = Path(directory) / "rejected.json"
+        for options, message in (
+            ((*wallet_args, "--mnemonic", WRONG_MNEMONIC), "is not in the checkpoint"),
+            (("--accounts", "7", "--mnemonic", mnemonic), "is not in the checkpoint"),
+            (("--accounts", "0", "--mnemonic", mnemonic), "--accounts must be between"),
+            (("--accounts", "8", "--mnemonic", mnemonic), "--accounts must be between"),
+        ):
+            rejected = subprocess.run(
+                [binary, "--actor-bundle", bundle, "--state", saved,
+                 "--config-out", rejected_config, *options],
+                capture_output=True, timeout=10,
+            )
+            assert rejected.returncode != 0
+            assert message.encode() in rejected.stderr
+            assert not rejected_config.exists()
+
+        with node(
+            binary, bundle,
+            "--state", saved, "--quiet", "--config-out", restored_config,
+            "--mnemonic", mnemonic, *wallet_args,
+        ) as url:
+            config = json.loads(restored_config.read_text())
+            assert config["available_accounts"] == genesis["available_accounts"]
+            assert config["private_keys"] == genesis["private_keys"], "restored keys differ"
+            assert config["wallet"] == genesis["wallet"], "restored wallet metadata differs"
             assert current_root(url) == root
             assert rpc(url, "eth_chainId") == hex(4242)
             assert rpc(url, "eth_accounts") == accounts
@@ -134,11 +174,11 @@ def main():
             for key in ("number", "timestamp", "gasLimit", "baseFeePerGas"):
                 assert restored[key] == head[key], key
             assert rpc(url, "eth_call", {"to": contract, "data": "0x"}, "latest") == word(99)
-            assert rpc(url, "eth_getBalance", SENDER, "latest") == "0x100000000000000000"
-            assert rpc(url, "eth_getTransactionCount", SENDER, "latest") == "0x7"
-            receipt = json.loads(cast(url, contract))
+            assert rpc(url, "eth_getBalance", sender, "latest") == "0x100000000000000000"
+            assert rpc(url, "eth_getTransactionCount", sender, "latest") == "0x7"
+            receipt = cast(url, config["private_keys"][0], contract)
             assert int(receipt["status"], 16) == 1, receipt
-            assert rpc(url, "eth_getTransactionCount", SENDER, "latest") == "0x8"
+            assert rpc(url, "eth_getTransactionCount", sender, "latest") == "0x8"
     print("checkpoint acceptance passed")
 
 

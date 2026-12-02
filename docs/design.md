@@ -73,6 +73,8 @@ configuration. Explicit `--number`, `--timestamp`, and `--base-fee` values confl
 `--state` also accepts a [live checkpoint](press.md#exporting-a-running-node). A checkpoint
 sets the initial actor state, network version, chain ID, block gas limit, number, timestamp,
 and base fee. It starts a new synthetic history and does not fund development accounts again.
+With an explicit `--mnemonic`, startup can recover keys for matching checkpoint accounts without
+changing state. Checkpoint restores without `--mnemonic` have no development wallet.
 
 An alternate `--actor-bundle <path>` is a genesis-time choice. Startup trusts the CAR's declared
 root, then loads its manifest and verifies the actor entries required for execution. The user is
